@@ -1,4 +1,4 @@
-const express = require('express'), bcrypt = require('bcryptjs'), jwt = require('jsonwebtoken'), cookie = require('cookie-parser'), crypto = require('crypto'), fs = require('fs'), path = require('path');
+const express = require('express'), bcrypt = require('bcryptjs'), jwt = require('jsonwebtoken'), cookie = require('cookie-parser'), crypto = require('crypto'), fs = require('fs');
 const TZ = process.env.INSTITUTE_TZ || 'Asia/Karachi', PROD = process.env.NODE_ENV === 'production', PORT = process.env.PORT || 3000;
 const SECRET = process.env.JWT_SECRET || (() => { if (PROD) throw new Error('JWT_SECRET is not set'); try { return fs.existsSync('.secret') ? fs.readFileSync('.secret', 'utf8') : (s => (fs.writeFileSync('.secret', s), s))(crypto.randomBytes(32).toString('hex')) } catch { return crypto.randomBytes(32).toString('hex') } })();
 // ---- database: Turso (cloud, used on Vercel) when TURSO_DATABASE_URL is set, otherwise a local portal.db file
@@ -25,9 +25,11 @@ create table if not exists quizzes(id integer primary key,title text not null,cr
 create table if not exists quiz_questions(id integer primary key,quiz_id integer,q text not null,opts text not null,answer integer not null);
 create table if not exists quiz_students(quiz_id integer,student_id integer,expires_at text,primary key(quiz_id,student_id));
 create table if not exists settings(k text primary key,v text);
+create table if not exists holidays(date text primary key,title text);
 create table if not exists quiz_attempts(quiz_id integer,student_id integer,plan text not null,answers text,score integer,total integer,passed integer,started_at text,submitted_at text,exits integer default 0,active integer default 0,reason text,primary key(quiz_id,student_id));
 create index if not exists ix_qq on quiz_questions(quiz_id);
 create index if not exists ix_en on enrollments(course_id);create index if not exists ix_pay on payments(student_id);`;
+const holidays = async () => new Map((await P('select date,title from holidays').all()).map(r => [r.date, r.title]));
 class E extends Error { constructor(m, s = 400) { super(m); this.status = s } }
 const today = () => new Date().toLocaleDateString('en-CA', { timeZone: TZ });
 const now = () => new Date().toLocaleTimeString('en-US', { timeZone: TZ, hour: '2-digit', minute: '2-digit' });
@@ -37,10 +39,14 @@ const addDays = (d, n) => new Date(Date.parse(d + 'T00:00:00Z') + n * 864e5).toI
 const isSun = d => new Date(d + 'T00:00:00Z').getUTCDay() === 0;
 const lastClosed = () => hr() >= CUT ? today() : addDays(today(), -1);
 const workdays = (from, to) => { const r = []; for (let d = from < addDays(to, -120) ? addDays(to, -120) : from; d <= to; d = addDays(d, 1))if (!isSun(d)) r.push(d); return r };
-const IN_FROM = envn('CHECKIN_FROM_HOUR', 15), IN_TO = envn('CHECKIN_TO_HOUR', 21);
+const hhmm = h => String(h).padStart(2, '0') + ':00', DEF_FROM = hhmm(envn('CHECKIN_FROM_HOUR', 15)), DEF_TO = hhmm(envn('CHECKIN_TO_HOUR', 21));
+const toMin = t => +t.slice(0, 2) * 60 + +t.slice(3);
 const minNow = () => { const p = new Intl.DateTimeFormat('en-GB', { timeZone: TZ, hour: 'numeric', minute: 'numeric', hourCycle: 'h23' }).formatToParts(new Date()); return +p.find(x => x.type === 'hour').value * 60 + +p.find(x => x.type === 'minute').value };
-const checkinOpen = () => { const m = minNow(); return m >= IN_FROM * 60 && m <= IN_TO * 60 };
-const fmtH = h => (h % 12 || 12) + ':00 ' + (h < 12 || h === 24 ? 'AM' : 'PM');
+// teacher check-in window: set by the admin (saved in settings), 3 PM to 9 PM until changed
+const inWindow = async () => ({ from: await getSet('checkin_from', DEF_FROM), to: await getSet('checkin_to', DEF_TO) });
+const checkinOpen = w => { const m = minNow(); return m >= toMin(w.from) && m <= toMin(w.to) };
+// a teacher is auto-marked Absent only after both the daily cutoff and the check-in window are over
+const teacherClosed = w => minNow() >= Math.max(CUT * 60, toMin(w.to) + 1) ? today() : addDays(today(), -1);
 const to12 = t => { const m = /^(\d{2}):(\d{2})$/.exec(t || ''); if (!m || +m[1] > 23 || +m[2] > 59) return null; const h = +m[1]; return String(h % 12 || 12).padStart(2, '0') + ':' + m[2] + ' ' + (h < 12 ? 'AM' : 'PM') };
 const isDate = d => /^\d{4}-\d{2}-\d{2}$/.test(d || '') && !isNaN(new Date(d));
 const hash = p => bcrypt.hashSync(p, 10), tmp = () => crypto.randomBytes(5).toString('hex');
@@ -81,7 +87,7 @@ const itCourses = async () => { if (await getSet('it_courses', '')) return; awai
 const adminReset = async () => { const p = process.env.ADMIN_RESET_PASSWORD; if (!p || p.length < 10) return; await P("update users set pw=?,token_ver=coalesce(token_ver,0)+1,locked=0,fails=0,locked_until=null where role='admin' and email=?").run(hash(p), (process.env.ADMIN_EMAIL || 'admin@skillpoint.edu').toLowerCase()); console.warn('ADMIN_RESET_PASSWORD was applied. Remove this variable now.') };
 let ready; const init = () => ready || (ready = (async () => {
   await multi(SCHEMA);
-  const need = [['quizzes', 'duration', 'integer default 0'], ['quizzes', 'expires_at', 'text'], ['quizzes', 'pass_pct', 'integer default 60'], ['quiz_attempts', 'exits', 'integer default 0'], ['quiz_attempts', 'active', 'integer default 0'], ['quiz_attempts', 'reason', 'text'], ['applications', 'role', "text default 'student'"], ['applications', 'pw', 'text'], ['quiz_students', 'expires_at', 'text'], ['users', 'status', "text default 'active'"], ['users', 'removed_at', 'text'], ['users', 'removed_info', 'text'], ['users', 'fails', 'integer default 0'], ['users', 'locked', 'integer default 0'], ['users', 'locked_until', 'text'], ['users', 'token_ver', 'integer default 0'], ['users', 'must_change', 'integer default 0'], ['users', 'recovery', 'text']];
+  const need = [['quizzes', 'duration', 'integer default 0'], ['quizzes', 'expires_at', 'text'], ['quizzes', 'pass_pct', 'integer default 60'], ['quiz_attempts', 'exits', 'integer default 0'], ['quiz_attempts', 'active', 'integer default 0'], ['quiz_attempts', 'reason', 'text'], ['applications', 'role', "text default 'student'"], ['applications', 'pw', 'text'], ['quiz_students', 'expires_at', 'text'], ['users', 'status', "text default 'active'"], ['users', 'removed_at', 'text'], ['users', 'removed_info', 'text'], ['users', 'fails', 'integer default 0'], ['users', 'locked', 'integer default 0'], ['users', 'locked_until', 'text'], ['users', 'token_ver', 'integer default 0'], ['users', 'must_change', 'integer default 0'], ['users', 'recovery', 'text'], ['applications', 'user_id', 'integer']];
   const have = await P('select ' + need.map(([t, c], i) => `(select count(*) from pragma_table_info('${t}') where name='${c}') c${i}`).join(',')).get();
   for (const [i, [t, c, d]] of need.entries()) if (!have['c' + i]) await multi(`alter table ${t} add column ${c} ${d}`);
   if (!have.c8) await multi('update quiz_students set expires_at=(select z.expires_at from quizzes z where z.id=quiz_students.quiz_id)');
@@ -129,7 +135,7 @@ app.post('/api/login', async (q, s) => {
   sess(s, u, u.token_ver || 0); s.json({ ok: 1, role: u.role })
 });
 app.post('/api/logout', (q, s) => { s.clearCookie('sp'); s.json({ ok: 1 }) });
-app.get('/api/me', auth(), async (q, s) => { const u = q.user; delete u.token_ver; delete u.status; if (u.role === 'admin') { u.hasRecovery = !!(await P('select recovery from users where id=?').get(u.id)).recovery; u.lastBackup = await getSet('last_backup', '') } if (u.role === 'teacher') { u.closed = isSun(today()); u.window = { open: checkinOpen(), from: fmtH(IN_FROM), to: fmtH(IN_TO) }; u.today = await P('select * from teacher_attendance where teacher_id=? and date=?').get(u.id, today()) || null } s.json(u) });
+app.get('/api/me', auth(), async (q, s) => { const u = q.user; delete u.token_ver; delete u.status; const hol = await P('select title from holidays where date=?').get(today()); u.holiday = hol ? hol.title : null; if (u.role === 'admin') { u.hasRecovery = !!(await P('select recovery from users where id=?').get(u.id)).recovery; u.lastBackup = await getSet('last_backup', '') } if (u.role === 'teacher') { const w = await inWindow(); u.closed = isSun(today()); u.window = { open: checkinOpen(w), from: to12(w.from), to: to12(w.to) }; u.today = await P('select * from teacher_attendance where teacher_id=? and date=?').get(u.id, today()) || null } s.json(u) });
 app.post('/api/password', auth(), async (q, s) => {
   limit('p' + q.user.id, 8, 9e5); const { current, next } = q.body; const u = await P('select pw,token_ver from users where id=?').get(q.user.id);
   if (!bcrypt.compareSync(String(current || ''), u.pw)) throw new E('Current password is wrong');
@@ -156,7 +162,20 @@ app.post('/api/email', auth(), async (q, s) => {
 
 app.post('/api/photo', auth(), async (q, s) => { const p = q.body.photo; if (p && (!/^data:image\/(jpeg|png|webp);base64,/.test(p) || p.length > 150000)) throw new E('Invalid photo'); await P('update users set photo=? where id=?').run(p || null, q.user.id); s.json({ ok: 1 }) });
 app.get('/api/public/config', async (q, s) => s.json({ teacherSignup: (await getSet('teacher_signup', '1')) === '1' }));
+app.get('/api/checkin-window', auth('admin'), async (q, s) => s.json(await inWindow()));
+app.put('/api/checkin-window', auth('admin'), async (q, s) => {
+  const { from, to } = q.body; if (!to12(from) || !to12(to)) throw new E('Enter a valid start and end time'); if (toMin(from) >= toMin(to)) throw new E('The end time must be after the start time');
+  await batch([['insert or replace into settings values(?,?)', 'checkin_from', from], ['insert or replace into settings values(?,?)', 'checkin_to', to]]); s.json({ ok: 1 })
+});
 app.put('/api/settings', auth('admin'), async (q, s) => { if (q.body.teacher_signup !== undefined) await setSet('teacher_signup', q.body.teacher_signup ? '1' : '0'); s.json({ ok: 1 }) });
+
+// ---- holidays: nobody is marked Absent on these dates
+app.get('/api/holidays', auth(), async (q, s) => s.json(await P('select date,title from holidays order by date desc').all()));
+app.post('/api/holidays', auth('admin'), async (q, s) => {
+  const { date } = q.body, title = String(q.body.title || '').trim().slice(0, 80) || 'Holiday'; if (!isDate(date)) throw new E('Choose a valid date'); if (isSun(date)) throw new E('Sunday is already a holiday');
+  await P('insert or replace into holidays(date,title) values(?,?)').run(date, title); s.json({ ok: 1 })
+});
+app.delete('/api/holidays/:date', auth('admin'), async (q, s) => { await P('delete from holidays where date=?').run(q.params.date); s.json({ ok: 1 }) });
 
 // ---- public admission
 app.get('/api/public/courses', async (q, s) => s.json(await P('select id,name from courses order by name').all()));
@@ -211,8 +230,10 @@ const detail = async (id, withFees = true, onlyTeacher = 0) => {
   u.fees = { total, paid, remaining: total - paid, status: paid >= total && total > 0 ? 'Paid' : paid > 0 ? 'Partial' : 'Unpaid', advance: Math.max(0, paid - total), payments: pays };
   const rec = await P('select a.date,a.status,a.course_id,c.name course from attendance a join courses c on c.id=a.course_id where a.student_id=?').all(id), have = new Set(rec.map(r => r.course_id + '|' + r.date));
   for (const c of u.courses) for (const d of workdays(c.since || u.admission_date || today(), lastClosed())) if (!have.has(c.id + '|' + d)) rec.push({ date: d, course_id: c.id, course: c.name, status: 'Absent', auto: 1 });
+  const hol = await holidays(), mine = rec.filter(r => !hol.has(r.date));
+  for (const c of u.courses) for (const d of hol.keys()) if (d >= (c.since || u.admission_date || today()) && d <= today()) mine.push({ date: d, course_id: c.id, course: c.name, status: 'Holiday', note: hol.get(d) });
   u.quizzes = await P(`select z.title,a.score,a.total,a.passed,a.submitted_at,a.reason,z.pass_pct from quiz_attempts a join quizzes z on z.id=a.quiz_id where a.student_id=? and a.submitted_at is not null ${onlyTeacher ? 'and z.created_by=?' : ''} order by a.submitted_at desc`).all(...(onlyTeacher ? [id, onlyTeacher] : [id]));
-  u.attendance = rec.filter(r => !isSun(r.date)).sort((a, b) => b.date.localeCompare(a.date)); u.summary = { Present: 0, Absent: 0, Leave: 0 }; u.attendance.forEach(r => u.summary[r.status]++);
+  u.attendance = mine.filter(r => !isSun(r.date)).sort((a, b) => b.date.localeCompare(a.date)); u.summary = { Present: 0, Absent: 0, Leave: 0, Holiday: 0 }; u.attendance.forEach(r => u.summary[r.status]++);
   if (!withFees) { delete u.fees; u.courses.forEach(c => { delete c.fee; delete c.paid }) } return u
 };
 app.get('/api/students/:id', auth(), async (q, s) => {
@@ -231,7 +252,7 @@ app.put('/api/teachers/:id', auth('admin'), async (q, s) => {
 for (const r of ['students', 'teachers']) app.delete(`/api/${r}/:id`, auth('admin'), async (q, s) => {
   const id = +q.params.id, role = r.slice(0, -1);
   if (!await P('select id from users where id=? and role=?').get(id, role)) throw new E('Not found', 404);
-  await batch([["update users set status='removed',removed_at=?,removed_info=(select group_concat(name,', ') from courses where teacher_id=users.id),token_ver=coalesce(token_ver,0)+1 where id=?", new Date().toISOString(), id], ...(role === 'teacher' ? [['update courses set teacher_id=null where teacher_id=?', id]] : [])]); s.json({ ok: 1 })
+  await batch(removeAccount(id, role)); s.json({ ok: 1 })
 });
 
 // ---- student attendance
@@ -240,7 +261,7 @@ app.get('/api/roster', auth('admin', 'teacher'), async (q, s) => {
   s.json(await P('select u.id,u.name,u.code,u.photo,a.status from enrollments e join users u on u.id=e.student_id left join attendance a on a.student_id=u.id and a.course_id=e.course_id and a.date=? where e.course_id=? and coalesce(u.status,\'active\')=\'active\' order by u.name').all(date, cid))
 });
 app.post('/api/attendance', auth('admin', 'teacher'), async (q, s) => {
-  const { course_id, date, records } = q.body; await canCourse(q.user, course_id); if (!isDate(date) || date > today()) throw new E('Choose a valid date (not in the future)'); if (isSun(date)) throw new E('Sunday is a holiday. Attendance is not taken.');
+  const { course_id, date, records } = q.body; await canCourse(q.user, course_id); if (!isDate(date) || date > today()) throw new E('Choose a valid date (not in the future)'); if (isSun(date)) throw new E('Sunday is a holiday. Attendance is not taken.'); if ((await holidays()).has(date)) throw new E('This date is a holiday. Attendance is not taken.');
   if (q.user.role === 'teacher' && date !== today()) throw new E('Teachers can mark attendance for today only. Ask the admin to change other days.', 403);
   const en = new Set((await P('select student_id from enrollments where course_id=?').all(+course_id)).map(r => r.student_id)), st = [];
   if (q.user.role === 'teacher') {
@@ -264,7 +285,7 @@ app.put('/api/enrollments', auth('admin'), async (q, s) => { const fee = Math.ro
 
 // ---- teacher check-in
 app.post('/api/checkin', auth('teacher'), async (q, s) => {
-  if (isSun(today())) throw new E('The institute is closed on Sunday'); if (!checkinOpen()) throw new E(`Check-in is open only from ${fmtH(IN_FROM)} to ${fmtH(IN_TO)}`); const r = await P('insert or ignore into teacher_attendance(teacher_id,date,check_in) values(?,?,?)').run(q.user.id, today(), now());
+  if (isSun(today())) throw new E('The institute is closed on Sunday'); if ((await holidays()).has(today())) throw new E('Today is a holiday'); const w = await inWindow(); if (!checkinOpen(w)) throw new E(`Check-in is open only from ${to12(w.from)} to ${to12(w.to)}`); const r = await P('insert or ignore into teacher_attendance(teacher_id,date,check_in) values(?,?,?)').run(q.user.id, today(), now());
   if (!r.changes) throw new E('You have already checked in today'); s.json({ ok: 1 })
 });
 app.post('/api/checkout', auth('teacher'), async (q, s) => {
@@ -272,45 +293,64 @@ app.post('/api/checkout', auth('teacher'), async (q, s) => {
   if (!r.changes) throw new E('Check in first, or you already checked out'); s.json({ ok: 1 })
 });
 app.put('/api/teacher-attendance', auth('admin'), async (q, s) => {
-  const { teacher_id, date, check_in, check_out } = q.body; if (!isDate(date) || date > today()) throw new E('Choose a valid date (not in the future)'); if (isSun(date)) throw new E('Sunday is a holiday');
+  const { teacher_id, date, check_in, check_out } = q.body; if (!isDate(date) || date > today()) throw new E('Choose a valid date (not in the future)'); if (isSun(date) || (await holidays()).has(date)) throw new E('This date is a holiday');
   if (!await P("select id from users where id=? and role='teacher'").get(+teacher_id)) throw new E('Teacher not found'); const ci = to12(check_in), co = check_out ? to12(check_out) : null; if (!ci || (check_out && !co)) throw new E('Enter valid times');
   await P('insert or replace into teacher_attendance(teacher_id,date,check_in,check_out) values(?,?,?,?)').run(+teacher_id, date, ci, co); s.json({ ok: 1 })
 });
 app.delete('/api/teacher-attendance', auth('admin'), async (q, s) => { if (!isDate(q.query.date)) throw new E('Choose a valid date'); await P('delete from teacher_attendance where teacher_id=? and date=?').run(+q.query.teacher_id, q.query.date); s.json({ ok: 1 }) });
 const tstat = async (id, joined) => {
   const rec = new Map((await P('select date,check_in,check_out from teacher_attendance where teacher_id=?').all(id)).map(r => [r.date, r]));
-  const rows = [...rec.values()].map(r => ({ ...r, status: 'Present' }));
-  for (const d of workdays(joined || today(), lastClosed())) if (!rec.has(d)) rows.push({ date: d, check_in: null, check_out: null, status: 'Absent', auto: 1 });
+  const hol = await holidays(), rows = [...rec.values()].filter(r => !hol.has(r.date)).map(r => ({ ...r, status: 'Present' }));
+  for (const d of hol.keys()) if (d >= (joined || today()) && d <= today()) rows.push({ date: d, check_in: null, check_out: null, status: 'Holiday', note: hol.get(d) });
+  for (const d of workdays(joined || today(), teacherClosed(await inWindow()))) if (!rec.has(d) && !hol.has(d)) rows.push({ date: d, check_in: null, check_out: null, status: 'Absent', auto: 1 });
   return rows.filter(r => !isSun(r.date)).sort((a, b) => b.date.localeCompare(a.date))
 };
 app.get('/api/teacher-attendance', auth('admin', 'teacher'), async (q, s) => {
   if (q.user.role === 'teacher') return s.json((await tstat(q.user.id, (await P('select admission_date d from users where id=?').get(q.user.id)).d)).slice(0, 120).map(r => ({ ...r, name: q.user.name })));
-  const d = isDate(q.query.date) ? q.query.date : today(), sun = isSun(d);
-  s.json((await P("select u.id,u.name,u.photo,t.check_in,t.check_out from users u left join teacher_attendance t on t.teacher_id=u.id and t.date=? where u.role='teacher' and coalesce(u.status,'active')='active' order by u.name").all(d)).map(r => ({ ...r, date: d, status: r.check_in ? 'Present' : sun ? 'Holiday' : d <= lastClosed() ? 'Absent' : 'Pending' })))
+  const d = isDate(q.query.date) ? q.query.date : today(), sun = isSun(d), off = (await holidays()).has(d), closed = teacherClosed(await inWindow());
+  s.json((await P("select u.id,u.name,u.photo,t.check_in,t.check_out from users u left join teacher_attendance t on t.teacher_id=u.id and t.date=? where u.role='teacher' and coalesce(u.status,'active')='active' order by u.name").all(d)).map(r => ({ ...r, date: d, status: off ? 'Holiday' : r.check_in ? 'Present' : sun ? 'Holiday' : d <= closed ? 'Absent' : 'Pending' })))
 });
 app.get('/api/teachers/:id', auth('admin'), async (q, s) => {
   const id = +q.params.id, u = await P("select id,name,email,phone,photo,admission_date from users where id=? and role='teacher'").get(id); if (!u) throw new E('Not found', 404);
   u.courses = await P('select c.id,c.name,(select count(*) from enrollments where course_id=c.id) students from courses c where teacher_id=?').all(id);
-  u.students = await P(`select u.id,u.name,u.code from users u where u.id in(${myStudents}?) order by u.name`).all(id); const all = await tstat(id, u.admission_date); u.attendance = all.slice(0, 60);
-  u.summary = all.reduce((a, r) => (a[r.status]++, a), { Present: 0, Absent: 0 }); s.json(u)
+  u.students = await P(`select u.id,u.name,u.code from users u where u.id in(${myStudents}?) order by u.name`).all(id); const all = await tstat(id, u.admission_date); u.attendance = all.slice(0, q.query.all ? 500 : 60);
+  u.summary = all.reduce((a, r) => (a[r.status]++, a), { Present: 0, Absent: 0, Holiday: 0 }); s.json(u)
 });
 
 // ---- applications & stats
 app.get('/api/applications', auth('admin'), async (q, s) => s.json(await P("select a.id,a.name,a.phone,a.email,a.course_id,a.status,a.created_at,a.role,c.name course from applications a left join courses c on c.id=a.course_id order by (a.status='Pending') desc,a.id desc").all()));
-app.post('/api/applications/:id/:act', auth('admin'), async (q, s) => {
-  const a = await P('select * from applications where id=?').get(+q.params.id); if (!a) throw new E('Not found', 404); if (a.status !== 'Pending') throw new E('Already reviewed');
-  if (q.params.act === 'reject') { await P("update applications set status='Rejected' where id=?").run(a.id); return s.json({ ok: 1 }) }
-  let r; if (a.role === 'teacher') { const p = person(a); r = { ...await dup(() => P("insert into users(role,name,email,phone,pw,admission_date) values('teacher',?,?,?,?,?) returning id").get(p.name, p.email, p.phone, a.pw, today())), password: null } }
+const removeAccount = (id, role) => [["update users set status='removed',removed_at=?,removed_info=(select group_concat(name,', ') from courses where teacher_id=users.id),token_ver=coalesce(token_ver,0)+1 where id=?", new Date().toISOString(), id], ...(role === 'teacher' ? [['update courses set teacher_id=null where teacher_id=?', id]] : [])];
+// the account that belongs to an application (older approved applications are matched by email)
+const appAccount = async a => (a.user_id ? await P('select id,status from users where id=?').get(a.user_id) : null) || await P('select id,status from users where email=? and role=?').get(a.email, a.role || 'student');
+const approve = async a => {
+  let r, u = a.status !== 'Pending' || a.user_id ? await appAccount(a) : null;
+  if (u) { if (u.status === 'removed') await P("update users set status='active',removed_at=null where id=?").run(u.id); r = { id: u.id, password: null } }
+  else if (a.role === 'teacher') { const p = person(a), pw = a.pw ? null : tmp(); r = { ...await dup(() => P("insert into users(role,name,email,phone,pw,admission_date) values('teacher',?,?,?,?,?) returning id").get(p.name, p.email, p.phone, a.pw || hash(pw), today())), password: pw } }
   else r = await createStudent(a, a.course_id ? [a.course_id] : [], undefined, a.pw);
-  await P("update applications set status='Approved' where id=?").run(a.id); s.json({ ...r, email: a.email, role: a.role || 'student' })
+  await P("update applications set status='Approved',user_id=? where id=?").run(r.id, a.id); return { ...r, email: a.email, role: a.role || 'student' }
+};
+const needApp = async id => { const a = await P('select * from applications where id=?').get(+id); if (!a) throw new E('Application not found', 404); return a };
+app.post('/api/applications/:id/:act', auth('admin'), async (q, s) => {
+  const a = await needApp(q.params.id), act = q.params.act; if (!['approve', 'reject'].includes(act)) throw new E('Not found', 404); if (a.status !== 'Pending') throw new E('Already reviewed');
+  if (act === 'reject') { await P("update applications set status='Rejected' where id=?").run(a.id); return s.json({ ok: 1 }) }
+  s.json(await approve(a))
 });
+app.put('/api/applications/:id/status', auth('admin'), async (q, s) => {
+  const a = await needApp(q.params.id), st = q.body.status; if (!['Pending', 'Approved', 'Rejected'].includes(st)) throw new E('Choose a valid status');
+  if (st === a.status) return s.json({ ok: 1 });
+  if (st === 'Approved') return s.json(await approve(a));
+  // leaving Approved: the account is moved to the Removed list (nothing is deleted)
+  const u = a.status === 'Approved' ? await appAccount(a) : null, move = u && u.status !== 'removed';
+  await batch([['update applications set status=?,user_id=? where id=?', st, u ? u.id : a.user_id ?? null, a.id], ...(move ? removeAccount(u.id, a.role || 'student') : [])]); s.json({ ok: 1, removed: !!move })
+});
+app.delete('/api/applications/:id', auth('admin'), async (q, s) => { await needApp(q.params.id); await P('delete from applications where id=?').run(+q.params.id); s.json({ ok: 1 }) });
 app.get('/api/stats', auth('admin'), async (q, s) => {
-  const c = async r => (await P("select count(*) n from users where role=? and coalesce(status,'active')='active'").get(r)).n;
+  const closed = teacherClosed(await inWindow()), off = (await holidays()).has(today()); const c = async r => (await P("select count(*) n from users where role=? and coalesce(status,'active')='active'").get(r)).n;
   const f = await P('select (select coalesce(sum(fee),0) from enrollments) total,(select coalesce(sum(amount),0) from payments) paid').get();
   s.json({
     fees: { total: f.total, paid: f.paid, remaining: f.total - f.paid, month: (await P('select coalesce(sum(amount),0) n from payments where substr(date,1,7)=?').get(today().slice(0, 7))).n, months: await P('select substr(date,1,7) m,sum(amount) amt from payments group by m order by m desc limit 12').all() },
     students: await c('student'), teachers: await c('teacher'), courses: (await P('select count(*) n from courses').get()).n, pending: (await P("select count(*) n from applications where status='Pending'").get()).n,
-    checkins: (await P("select u.name,t.check_in,t.check_out from users u left join teacher_attendance t on t.teacher_id=u.id and t.date=? where u.role='teacher' and coalesce(u.status,'active')='active' order by t.check_in is null,t.check_in").all(today())).map(r => ({ ...r, status: r.check_in ? 'Present' : isSun(today()) ? 'Holiday' : hr() >= CUT ? 'Absent' : 'Pending' }))
+    checkins: (await P("select u.name,t.check_in,t.check_out from users u left join teacher_attendance t on t.teacher_id=u.id and t.date=? where u.role='teacher' and coalesce(u.status,'active')='active' order by t.check_in is null,t.check_in").all(today())).map(r => ({ ...r, status: off ? 'Holiday' : r.check_in ? 'Present' : isSun(today()) ? 'Holiday' : closed === today() ? 'Absent' : 'Pending' }))
   })
 });
 
@@ -433,14 +473,14 @@ app.get('/api/removed/:id', auth('admin'), async (q, s) => {
   const id = +q.params.id, u = await P("select id,role,name,email,phone,photo,code,admission_date,removed_at,removed_info from users where id=? and status='removed'").get(id); if (!u) throw new E('Not found', 404);
   u.record = u.role === 'student' ? await detail(id, true) : { attendance: (await tstat(id, u.admission_date)).slice(0, 500) }; s.json(u)
 });
-app.post('/api/users/:id/restore', auth('admin'), async (q, s) => { await P("update users set status='active',removed_at=null where id=? and status='removed'").run(+q.params.id); s.json({ ok: 1 }) });
+app.post('/api/users/:id/restore', auth('admin'), async (q, s) => { const id = +q.params.id; await batch([["update users set status='active',removed_at=null where id=? and status='removed'", id], ["update applications set status='Approved' where user_id=?", id]]); s.json({ ok: 1 }) });
 app.delete('/api/removed/:id', auth('admin'), async (q, s) => {
   limit('pd' + q.user.id, 6, 36e5); const id = +q.params.id, a = await P('select pw from users where id=?').get(q.user.id); if (!bcrypt.compareSync(String(q.body.password || ''), a.pw)) throw new E('Your password is wrong');
   if (!await P("select id from users where id=? and status='removed'").get(id)) throw new E('Only removed accounts can be deleted forever', 404);
-  await batch([['delete from enrollments where student_id=?', id], ['delete from attendance where student_id=?', id], ['delete from payments where student_id=?', id], ['delete from quiz_students where student_id=?', id], ['delete from quiz_attempts where student_id=?', id], ['delete from teacher_attendance where teacher_id=?', id], ['delete from users where id=?', id]]); s.json({ ok: 1 })
+  await batch([['delete from enrollments where student_id=?', id], ['delete from attendance where student_id=?', id], ['delete from payments where student_id=?', id], ['delete from quiz_students where student_id=?', id], ['delete from quiz_attempts where student_id=?', id], ['delete from teacher_attendance where teacher_id=?', id], ['update applications set user_id=null where user_id=?', id], ['delete from users where id=?', id]]); s.json({ ok: 1 })
 });
-const TABLES = { users: ['id', 'role', 'name', 'email', 'phone', 'photo', 'pw', 'code', 'admission_date', 'status', 'removed_at', 'removed_info', 'fails', 'locked', 'locked_until', 'token_ver', 'must_change'], courses: ['id', 'name', 'fee', 'teacher_id'], enrollments: ['student_id', 'course_id', 'fee', 'since'], attendance: ['student_id', 'course_id', 'date', 'status', 'marked_by'], payments: ['id', 'student_id', 'course_id', 'amount', 'date', 'note'], teacher_attendance: ['teacher_id', 'date', 'check_in', 'check_out'], applications: ['id', 'name', 'phone', 'email', 'course_id', 'status', 'created_at', 'role', 'pw'], quizzes: ['id', 'title', 'created_by', 'per_student', 'created_at', 'duration', 'expires_at', 'pass_pct'], quiz_questions: ['id', 'quiz_id', 'q', 'opts', 'answer'], quiz_students: ['quiz_id', 'student_id', 'expires_at'], quiz_attempts: ['quiz_id', 'student_id', 'plan', 'answers', 'score', 'total', 'passed', 'started_at', 'submitted_at', 'exits', 'active', 'reason'], settings: ['k', 'v'] };
-const DEL_ORDER = ['attendance', 'payments', 'enrollments', 'teacher_attendance', 'quiz_attempts', 'quiz_students', 'quiz_questions', 'quizzes', 'applications', 'courses', 'users', 'settings'], INS_ORDER = ['users', 'courses', 'applications', 'enrollments', 'attendance', 'payments', 'teacher_attendance', 'quizzes', 'quiz_questions', 'quiz_students', 'quiz_attempts', 'settings'];
+const TABLES = { users: ['id', 'role', 'name', 'email', 'phone', 'photo', 'pw', 'code', 'admission_date', 'status', 'removed_at', 'removed_info', 'fails', 'locked', 'locked_until', 'token_ver', 'must_change'], courses: ['id', 'name', 'fee', 'teacher_id'], enrollments: ['student_id', 'course_id', 'fee', 'since'], attendance: ['student_id', 'course_id', 'date', 'status', 'marked_by'], payments: ['id', 'student_id', 'course_id', 'amount', 'date', 'note'], teacher_attendance: ['teacher_id', 'date', 'check_in', 'check_out'], applications: ['id', 'name', 'phone', 'email', 'course_id', 'status', 'created_at', 'role', 'pw', 'user_id'], quizzes: ['id', 'title', 'created_by', 'per_student', 'created_at', 'duration', 'expires_at', 'pass_pct'], quiz_questions: ['id', 'quiz_id', 'q', 'opts', 'answer'], quiz_students: ['quiz_id', 'student_id', 'expires_at'], quiz_attempts: ['quiz_id', 'student_id', 'plan', 'answers', 'score', 'total', 'passed', 'started_at', 'submitted_at', 'exits', 'active', 'reason'], settings: ['k', 'v'], holidays: ['date', 'title'] };
+const DEL_ORDER = ['attendance', 'payments', 'enrollments', 'teacher_attendance', 'quiz_attempts', 'quiz_students', 'quiz_questions', 'quizzes', 'applications', 'courses', 'users', 'settings', 'holidays'], INS_ORDER = ['users', 'courses', 'applications', 'enrollments', 'attendance', 'payments', 'teacher_attendance', 'quizzes', 'quiz_questions', 'quiz_students', 'quiz_attempts', 'settings', 'holidays'];
 app.get('/api/backup', auth('admin'), async (q, s) => {
   const withPw = q.query.pw === '1', out = { app: 'skillpoint', version: 1, exportedAt: new Date().toISOString(), includesPasswords: withPw, tables: {} };
   for (const t of INS_ORDER) { const cols = TABLES[t].filter(c => withPw || c !== 'pw'); out.tables[t] = await P(`select ${cols.join(',')} from ${t}`).all() }
@@ -449,6 +489,7 @@ app.get('/api/backup', auth('admin'), async (q, s) => {
 app.post('/api/restore', auth('admin'), async (q, s) => {
   limit('rs' + q.user.id, 5, 36e5); const a = await P('select pw from users where id=?').get(q.user.id); if (!bcrypt.compareSync(String(q.body.password || ''), a.pw)) throw new E('Your password is wrong');
   const d = q.body.backup; if (!d || d.app !== 'skillpoint' || !d.tables) throw new E('This is not a valid backup file');
+  d.tables.holidays = d.tables.holidays || [];
   for (const t of INS_ORDER) if (!Array.isArray(d.tables[t])) throw new E('The backup file is incomplete (' + t + ')');
   const U = d.tables.users; if (!U.some(u => u.role === 'admin')) throw new E('The backup has no admin account');
   for (const u of U) if (!['admin', 'teacher', 'student'].includes(u.role) || typeof u.email !== 'string' || typeof u.name !== 'string' || !Number.isInteger(u.id)) throw new E('The backup file has a damaged account record');
@@ -467,24 +508,16 @@ app.get('/api/monthly', auth('admin'), async (q, s) => {
   const students = await P("select u.id,u.name,u.code,u.admission_date,(select coalesce(sum(fee),0) from enrollments where student_id=u.id) total,(select coalesce(sum(amount),0) from payments where student_id=u.id) paid from users u where u.role='student' and coalesce(u.status,'active')='active' order by u.name").all();
   const enr = await P('select student_id,course_id,since from enrollments').all(), att = await P('select student_id,course_id,date,status from attendance where substr(date,1,7)=?').all(m);
   const have = new Set(att.map(r => r.student_id + '|' + r.course_id + '|' + r.date)), cnt = new Map(), bump = (id, st) => { const o = cnt.get(id) || { Present: 0, Absent: 0, Leave: 0 }; o[st]++; cnt.set(id, o) };
-  for (const r of att) if (!isSun(r.date)) bump(r.student_id, r.status);
+  const hol = await holidays(); for (const r of att) if (!isSun(r.date) && !hol.has(r.date)) bump(r.student_id, r.status);
   const adm = new Map(students.map(x => [x.id, x.admission_date]));
-  for (const e of enr) { if (!adm.has(e.student_id)) continue; let from = e.since || adm.get(e.student_id) || start; if (from < start) from = start; if (to < from) continue; for (const d of workdays(from, to)) if (!have.has(e.student_id + '|' + e.course_id + '|' + d)) bump(e.student_id, 'Absent') }
+  for (const e of enr) { if (!adm.has(e.student_id)) continue; let from = e.since || adm.get(e.student_id) || start; if (from < start) from = start; if (to < from) continue; for (const d of workdays(from, to)) if (!hol.has(d) && !have.has(e.student_id + '|' + e.course_id + '|' + d)) bump(e.student_id, 'Absent') }
   const teachers = await P("select id,name,admission_date from users where role='teacher' and coalesce(status,'active')='active' order by name").all(), th = new Set((await P('select teacher_id,date from teacher_attendance where substr(date,1,7)=?').all(m)).map(r => r.teacher_id + '|' + r.date));
-  const tt = teachers.map(t => { let from = t.admission_date || start; if (from < start) from = start; let present = 0, absent = 0; if (to >= from) for (const d of workdays(from, to)) th.has(t.id + '|' + d) ? present++ : absent++; return { name: t.name, present, absent } });
+  const tEnd = teacherClosed(await inWindow()), tto = endD < tEnd ? endD : tEnd;
+  const tt = teachers.map(t => { let from = t.admission_date || start; if (from < start) from = start; let present = 0, absent = 0; if (tto >= from) for (const d of workdays(from, tto)) if (!hol.has(d)) th.has(t.id + '|' + d) ? present++ : absent++; return { name: t.name, present, absent } });
   s.json({ month: m, payments: pays, collected: pays.reduce((a, p) => a + p.amount, 0), students: students.map(x => ({ name: x.name, code: x.code, ...(cnt.get(x.id) || { Present: 0, Absent: 0, Leave: 0 }), total: x.total, paid: x.paid, remaining: x.total - x.paid })), teachers: tt })
 });
 
-
-
-app.get('/', (req, res) => {
-    res.sendFile(path.join(__dirname, 'public', 'index.html'));
-});
-
-app.use(express.static(path.join(__dirname, 'public'), {
-    maxAge: '1h'
-}));
-
+app.use(express.static('public', { maxAge: '1h' }));
 app.use((e, q, s, n) => { if (!(e instanceof E)) console.error(e); s.status(e.status || 500).json({ error: e instanceof E ? e.message : 'Something went wrong' }) });
 module.exports = app;
 if (require.main === module) app.listen(PORT, () => console.log('Skill Point Institute portal running on http://localhost:' + PORT));
