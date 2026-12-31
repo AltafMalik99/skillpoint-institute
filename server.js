@@ -517,6 +517,12 @@ app.get('/api/monthly', auth('admin'), async (q, s) => {
   s.json({ month: m, payments: pays, collected: pays.reduce((a, p) => a + p.amount, 0), students: students.map(x => ({ name: x.name, code: x.code, ...(cnt.get(x.id) || { Present: 0, Absent: 0, Leave: 0 }), total: x.total, paid: x.paid, remaining: x.total - x.paid })), teachers: tt })
 });
 
+
+app.get('/', (req, res) => {
+    res.sendFile(require('path').join(__dirname, 'public', 'index.html'));
+});
+
+
 app.use(express.static('public', { maxAge: '1h' }));
 app.use((e, q, s, n) => { if (!(e instanceof E)) console.error(e); s.status(e.status || 500).json({ error: e instanceof E ? e.message : 'Something went wrong' }) });
 module.exports = app;
